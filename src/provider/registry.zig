@@ -211,6 +211,56 @@ pub const ProviderRegistry = struct {
         return items;
     }
 
+    pub fn buildAgentkitCatalog(self: *const Self, allocator: std.mem.Allocator) ![]framework.ProviderCatalogEntry {
+        const items = try allocator.alloc(framework.ProviderCatalogEntry, self.entries.items.len);
+        errdefer allocator.free(items);
+
+        for (self.entries.items, 0..) |entry, index| {
+            const has_credentials = switch (entry.info.auth_kind) {
+                .none => true,
+                .api_key => if (self.auth_runtime) |runtime_ref| runtime_ref.hasApiKey(entry.info.id) else false,
+            };
+            const health_state: framework.ProviderHealthState = if (has_credentials) .ready else .needs_auth;
+
+            const models = try allocator.alloc(framework.ProviderModelInfo, entry.info.models.len);
+            errdefer allocator.free(models);
+            for (entry.info.models, 0..) |item, model_index| {
+                models[model_index] = .{
+                    .provider_id = try allocator.dupe(u8, item.provider_id),
+                    .model_id = try allocator.dupe(u8, item.model_id),
+                    .label = try allocator.dupe(u8, item.display_name),
+                    .supports_streaming = true,
+                    .supports_tools = true,
+                };
+            }
+
+            items[index] = .{
+                .definition = .{
+                    .id = try allocator.dupe(u8, entry.info.id),
+                    .label = try allocator.dupe(u8, entry.info.display_name),
+                    .default_model = .{
+                        .provider_id = try allocator.dupe(u8, entry.info.default_model.provider_id),
+                        .model_id = try allocator.dupe(u8, entry.info.default_model.model_id),
+                    },
+                    .auth_kind = switch (entry.info.auth_kind) {
+                        .none => .none,
+                        .api_key => .api_key,
+                    },
+                    .supports_streaming = true,
+                    .supports_tools = true,
+                },
+                .health = .{
+                    .provider_id = try allocator.dupe(u8, entry.info.id),
+                    .state = health_state,
+                    .message = if (has_credentials) null else try allocator.dupe(u8, "needs_auth"),
+                },
+                .models = models,
+            };
+        }
+
+        return items;
+    }
+
     pub fn makeClient(self: *const Self, ref: provider_model.ModelRef) !?provider_client_model.ProviderClient {
         for (self.entries.items) |entry| {
             if (std.mem.eql(u8, entry.info.id, ref.provider_id)) {
@@ -384,4 +434,36 @@ test "provider registry passes persisted api key into client creation context" {
     try std.testing.expect(maybe_client != null);
     maybe_client.?.deinit(std.testing.allocator);
     try std.testing.expect(State.saw_api_key);
+}
+
+test "provider registry can build framework agentkit catalog" {
+    var tmp_dir = std.testing.tmpDir(.{});
+    defer tmp_dir.cleanup();
+    const root_path = try tmp_dir.dir.realpathAlloc(std.testing.allocator, ".");
+    defer std.testing.allocator.free(root_path);
+    const auth_path = try std.fs.path.join(std.testing.allocator, &.{ root_path, "provider-auth.json" });
+    defer std.testing.allocator.free(auth_path);
+
+    var auth_runtime = try auth_model.ProviderAuthRuntime.init(std.testing.allocator, null, auth_path);
+    defer {
+        auth_runtime.deinit();
+        std.testing.allocator.destroy(auth_runtime);
+    }
+    try auth_runtime.setApiKey("openai", "secret");
+
+    var registry = ProviderRegistry.init(std.testing.allocator, null, null);
+    defer registry.deinit();
+    registry.setAuthRuntime(auth_runtime);
+    try registry.registerAnthropic();
+    try registry.registerOpenAI();
+
+    const catalog = try registry.buildAgentkitCatalog(std.testing.allocator);
+    defer {
+        for (catalog) |*item| item.deinit(std.testing.allocator);
+        std.testing.allocator.free(catalog);
+    }
+
+    try std.testing.expectEqual(@as(usize, 2), catalog.len);
+    try std.testing.expect(framework.agentkitIsProviderReady(catalog, "openai"));
+    try std.testing.expect(!framework.agentkitIsProviderReady(catalog, "anthropic"));
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const framework = @import("framework");
 const provider = @import("../../provider/root.zig");
 const builtin = @import("builtin.zig");
 const types = @import("types.zig");
@@ -27,10 +28,19 @@ pub const CategoryResolver = struct {
     }
 
     fn resolvePolicy(self: *const Self, policy: types.CategoryPolicy) !types.CategoryExecutionPlan {
-        const selected = if (self.isModelAvailable(policy.preferred_model))
+        const catalog = try self.registry.buildAgentkitCatalog(self.allocator);
+        defer {
+            for (catalog) |*item| item.deinit(self.allocator);
+            self.allocator.free(catalog);
+        }
+
+        const selected = if (framework.agentkitIsModelReady(catalog, .{
+            .provider_id = policy.preferred_model.provider_id,
+            .model_id = policy.preferred_model.model_id,
+        }))
             try policy.preferred_model.clone(self.allocator)
         else
-            try self.resolveFallbackModel(policy);
+            try self.resolveFallbackModel(policy, catalog);
 
         const fallbacks = try self.allocator.alloc(provider.ModelRef, policy.fallback_chain.len);
         errdefer self.allocator.free(fallbacks);
@@ -47,21 +57,23 @@ pub const CategoryResolver = struct {
         };
     }
 
-    fn resolveFallbackModel(self: *const Self, policy: types.CategoryPolicy) !provider.ModelRef {
+    fn resolveFallbackModel(self: *const Self, policy: types.CategoryPolicy, catalog: []const framework.ProviderCatalogEntry) !provider.ModelRef {
         for (policy.fallback_chain) |fallback| {
-            if (self.isModelAvailable(fallback)) {
+            if (framework.agentkitIsModelReady(catalog, .{
+                .provider_id = fallback.provider_id,
+                .model_id = fallback.model_id,
+            })) {
                 return fallback.clone(self.allocator);
             }
         }
 
-        if (self.registry.defaultModel()) |default_model| {
-            return default_model.clone(self.allocator);
+        if (framework.agentkitDefaultReadyModel(catalog)) |default_model| {
+            return .{
+                .provider_id = try self.allocator.dupe(u8, default_model.provider_id),
+                .model_id = try self.allocator.dupe(u8, default_model.model_id),
+            };
         }
         return error.NoFallbackModelAvailable;
-    }
-
-    fn isModelAvailable(self: *const Self, model_ref: provider.ModelRef) bool {
-        return self.registry.isModelReady(model_ref);
     }
 };
 
